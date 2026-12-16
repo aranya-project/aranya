@@ -17,11 +17,6 @@
 //!   - HPKE (Hybrid Public Key Encryption) keys for use with MLS or other protocols
 //!   - Post-quantum algorithms (e.g., ML-KEM, ML-DSA)
 //!
-//! - **Subject Alternative Names (SANs)**: The Common Name (CN) is automatically added
-//!   as either a DNS SAN (for hostnames) or IP SAN (for IP addresses). Explicit SAN
-//!   support could be added in the future via `--dns` and `--ip` flags to allow additional
-//!   SANs beyond the CN.
-//!
 //! - **Certificate extensions**: Support for additional X.509 extensions such as
 //!   custom OIDs and extension values.
 //!
@@ -51,6 +46,23 @@
 //! .unwrap();
 //! ```
 //!
+//! # Multiple Addresses (SANs)
+//!
+//! By default the CN is the certificate's only Subject Alternative Name (SAN).
+//! A device reachable at several IPs or DNS names can list them all:
+//!
+//! ```
+//! use aranya_certgen::{CaCert, SubjectAltName};
+//!
+//! let ca = CaCert::new("My Root CA", 365).unwrap();
+//! let sans = [
+//!     SubjectAltName::Ip("10.0.0.5".parse().unwrap()),
+//!     SubjectAltName::Ip("fd00::5".parse().unwrap()),
+//!     SubjectAltName::dns("device1.example.com").unwrap(),
+//! ];
+//! let signed = ca.generate_with_sans("device1", &sans, 365).unwrap();
+//! ```
+//!
 //! # Loading an Existing CA
 //!
 //! ```no_run
@@ -66,5 +78,5 @@
 mod cert;
 mod error;
 
-pub use cert::{CaCert, CertPaths, SaveOptions, SignedCert};
+pub use cert::{CaCert, CertPaths, DnsName, SaveOptions, SignedCert, SubjectAltName};
 pub use error::CertGenError;

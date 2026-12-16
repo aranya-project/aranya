@@ -27,6 +27,14 @@ aranya-certgen ca --cn "My Company CA"
 aranya-certgen signed ca --cn webserver
 ```
 
+### Create a Certificate Valid for Several Addresses
+
+```bash
+aranya-certgen signed ca --cn device1 \
+    --ip 10.0.0.5 --ip fd00::5 \
+    --dns device1.example.com --dns device1.local
+```
+
 ## Commands
 
 ### `aranya-certgen ca`
@@ -50,25 +58,39 @@ The CA path prefix is required to ensure the expected CA certificate is used for
 | Argument/Option | Description | Default |
 |-----------------|-------------|---------|
 | `<CA>` | Path prefix for CA files (loads {CA}.crt.pem and {CA}.key.pem) | required |
-| `--cn <NAME>` | Common Name (CN) for the certificate. Also used as the subject alternative name (SAN); see below | required |
+| `--cn <NAME>` | Common Name (CN) for the certificate. Used as the only subject alternative name (SAN) when no `--ip`/`--dns` is given; see below | required |
+| `--ip <ADDR>` | IPv4 or IPv6 address SAN. Repeatable | — |
+| `--dns <NAME>` | DNS name SAN (wildcards like `*.example.com` allowed). Repeatable | — |
 | `-o, --output <PATH>` | Output path prefix (creates {output}.crt.pem and {output}.key.pem) | `cert` |
 | `--days <DAYS>` | Validity period in days | `365` |
 | `-p` | Create parent directories if they don't exist | — |
 | `-f, --force` | Overwrite existing files | — |
 
-### Choosing the Common Name for Aranya devices
+### Choosing SANs for Aranya devices
 
 Signed certificates include both the ServerAuth and ClientAuth extended key
 usages, so one certificate serves as both the device's client and server
 identity for Aranya's mTLS sync.
 
-The `--cn` value is also written as the certificate's only SAN. If it parses as
-an IP address it becomes an IP SAN, otherwise a DNS SAN. When a daemon syncs
-with a peer it uses the host part of the peer's address as the TLS server name,
-so **the CN must exactly match the IP address or DNS name other devices use to
-reach this device**. For example, if peers call `add_sync_peer` with
-`10.0.0.5:4321`, generate the device's certificate with `--cn 10.0.0.5`. A
-certificate from this tool cannot cover more than one address.
+When a daemon syncs with a peer it uses the host part of the peer's address as
+the TLS server name, and rustls checks it only against the certificate's SANs
+(the CN is ignored). So **the certificate's SANs must include every IP address
+or DNS name other devices use to reach this device**.
+
+- With no `--ip` or `--dns`, the `--cn` value is the only SAN: an IP SAN if it
+  parses as an IP address, otherwise a DNS SAN. For example, if peers call
+  `add_sync_peer` with `10.0.0.5:4321`, use `--cn 10.0.0.5`.
+- With any `--ip` or `--dns`, exactly those SANs are used and the CN is **not**
+  added, so the CN can be a descriptive name. Repeat the flags to list every
+  address the device is reachable at, e.g. LAN and VPN IPs plus a DNS name.
+
+IP addresses must be given with `--ip`; `--dns 10.0.0.5` is rejected because
+rustls never matches an IP address against a DNS SAN.
+Other `--dns` values are only lightly checked, so double-check the `SANs:` line
+in the output (a name with a port, like `host:4321`, will never match).
+
+When `--ip`/`--dns` are given and the CN is not one of them, the tool prints a
+warning as a reminder that peers cannot connect using the CN.
 
 ## Example Output
 
@@ -80,6 +102,13 @@ Generating root CA certificate...
 $ aranya-certgen signed ca --cn webserver
 Generating certificate 'webserver'...
   Certificate: ./cert.crt.pem
+  SANs: DNS:webserver
+
+$ aranya-certgen signed ca --cn device1 --ip 10.0.0.5 --dns device1.local
+Generating certificate 'device1'...
+  Certificate: ./cert.crt.pem
+  SANs: IP:10.0.0.5, DNS:device1.local
+  Warning: CN 'device1' is not a SAN; peers cannot connect using it
 ```
 
 ## Renewing Certificates
@@ -151,4 +180,5 @@ openssl req -x509 \
 ```
 
 The `-CA` option requires OpenSSL 3.0 or later. rustls ignores the CN, so the
-`subjectAltName` extension is required (use `IP:<addr>` for an IP address).
+`subjectAltName` extension is required (use `IP:<addr>` for an IP address; list
+several comma-separated, e.g. `subjectAltName=IP:10.0.0.5,DNS:device1.local`).

@@ -3,7 +3,7 @@
 
 use std::{fs, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
-use aranya_certgen::{CaCert, CertPaths, SaveOptions, SignedCert};
+use aranya_certgen::{CaCert, CertPaths, SaveOptions, SignedCert, SubjectAltName};
 use quinn::rustls::{
     self,
     pki_types::{CertificateDer, PrivateKeyDer},
@@ -38,6 +38,12 @@ impl QuicTestSetup {
     ///
     /// Both parties can successfully verify each other's certificates.
     fn with_shared_ca() -> Self {
+        Self::with_server_sans(&[])
+    }
+
+    /// Like [`Self::with_shared_ca`], but the server cert lists `sans` as its
+    /// SANs. An empty slice uses the CN (`127.0.0.1`) as the only SAN.
+    fn with_server_sans(sans: &[SubjectAltName]) -> Self {
         let temp_dir = TempDir::new().expect("failed to create temp dir");
 
         // Create a single CA that both client and server will trust
@@ -45,7 +51,7 @@ impl QuicTestSetup {
 
         // Generate server and client certs signed by the same CA
         let server_cert = ca
-            .generate("127.0.0.1", 365)
+            .generate_with_sans("127.0.0.1", sans, 365)
             .expect("failed to generate server cert");
         let client_cert = ca
             .generate("127.0.0.1", 365)
@@ -212,8 +218,19 @@ impl QuicTestSetup {
     ///
     /// Returns the connection result, which may be an error if the handshake fails.
     async fn connect(&self) -> Result<quinn::Connection, quinn::ConnectionError> {
+        self.connect_as("127.0.0.1").await
+    }
+
+    /// Connects to the server, verifying its cert against `server_name`.
+    ///
+    /// The daemon uses the host part of a peer's address as the server name,
+    /// so this simulates dialing the same device via different addresses.
+    async fn connect_as(
+        &self,
+        server_name: &str,
+    ) -> Result<quinn::Connection, quinn::ConnectionError> {
         self.client_endpoint
-            .connect_with(self.client_config.clone(), self.server_addr, "127.0.0.1")
+            .connect_with(self.client_config.clone(), self.server_addr, server_name)
             .expect("failed to start connection")
             .await
     }
@@ -443,4 +460,122 @@ async fn test_serialized_message_exchange() {
     // Verify server received and processed the request
     let server_received = server_handle.await.expect("server task panicked");
     assert_eq!(server_received, request_msg);
+}
+
+/// Asserts that a connection failed because the server cert is not valid for
+/// `name`, rather than for some unrelated reason.
+#[track_caller]
+fn assert_name_rejected(res: Result<quinn::Connection, quinn::ConnectionError>, name: &str) {
+    match res {
+        Ok(_) => panic!("connect as {name} should fail: not in SANs"),
+        Err(quinn::ConnectionError::TransportError(err)) => assert!(
+            err.reason.contains("not valid for name"),
+            "connect as {name} failed for the wrong reason: {err}"
+        ),
+        Err(err) => panic!("connect as {name} failed for the wrong reason: {err}"),
+    }
+}
+
+/// Tests that a device whose cert lists several SANs is reachable via each of
+/// them, and that a name not in its SANs is rejected.
+///
+/// The server name is what rustls verifies against the cert's SANs; the daemon
+/// sets it to the host part of the peer address. All connections go to the
+/// same loopback socket so the test does not depend on extra interfaces.
+#[tokio::test]
+async fn test_multiple_sans_each_accepted() {
+    let sans = [
+        SubjectAltName::Ip("127.0.0.1".parse().unwrap()),
+        SubjectAltName::Ip("10.0.0.5".parse().unwrap()),
+        SubjectAltName::Ip("fd00::5".parse().unwrap()),
+        SubjectAltName::dns("device1.example.com").unwrap(),
+        SubjectAltName::dns("*.lan.example.com").unwrap(),
+    ];
+    let setup = QuicTestSetup::with_server_sans(&sans);
+
+    let accepted = [
+        "127.0.0.1",
+        "10.0.0.5",
+        "fd00::5",
+        "device1.example.com",
+        "device1.lan.example.com",
+    ];
+    let rejected = [
+        "10.0.0.6",
+        "device2.example.com",
+        "a.b.lan.example.com",
+        "localhost",
+    ];
+    let total = accepted.len() + rejected.len();
+
+    // Accept and drive every incoming handshake; results are checked client-side.
+    let server_endpoint = setup.server_endpoint.clone();
+    let server_handle = tokio::spawn(async move {
+        for _ in 0..total {
+            let incoming = server_endpoint
+                .accept()
+                .await
+                .expect("no incoming connection");
+            let _ = incoming.await;
+        }
+    });
+
+    for name in accepted {
+        let conn = tokio::time::timeout(Duration::from_secs(5), setup.connect_as(name))
+            .await
+            .unwrap_or_else(|_| panic!("connect as {name} timed out"));
+        let conn = conn.unwrap_or_else(|e| panic!("connect as {name} should succeed: {e}"));
+        conn.close(0u32.into(), b"done");
+    }
+
+    for name in rejected {
+        let res = tokio::time::timeout(Duration::from_secs(5), setup.connect_as(name))
+            .await
+            .unwrap_or_else(|_| panic!("connect as {name} timed out"));
+        assert_name_rejected(res, name);
+    }
+
+    tokio::time::timeout(Duration::from_secs(5), server_handle)
+        .await
+        .expect("server task timed out")
+        .expect("server task panicked");
+}
+
+/// Tests that when explicit SANs are given the CN is not added as a SAN, so a
+/// cert for `127.0.0.1` with only a DNS SAN cannot be used via `127.0.0.1`.
+#[tokio::test]
+async fn test_explicit_sans_exclude_cn() {
+    let sans = [SubjectAltName::dns("device1.example.com").unwrap()];
+    let setup = QuicTestSetup::with_server_sans(&sans);
+
+    let server_endpoint = setup.server_endpoint.clone();
+    let server_handle = tokio::spawn(async move {
+        for _ in 0..2 {
+            let incoming = server_endpoint
+                .accept()
+                .await
+                .expect("no incoming connection");
+            let _ = incoming.await;
+        }
+    });
+
+    let conn = tokio::time::timeout(
+        Duration::from_secs(5),
+        setup.connect_as("device1.example.com"),
+    )
+    .await
+    .expect("connect via DNS SAN timed out")
+    .expect("DNS SAN should be accepted");
+    conn.close(0u32.into(), b"done");
+
+    // The CN is not a SAN when explicit SANs are given.
+    let res = tokio::time::timeout(Duration::from_secs(5), setup.connect_as("127.0.0.1"))
+        .await
+        .expect("connect via CN timed out");
+    assert_name_rejected(res, "127.0.0.1");
+
+    tokio::time::timeout(Duration::from_secs(5), server_handle)
+        .await
+        .expect("server task timed out")
+        .expect("server task panicked");
 }

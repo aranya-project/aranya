@@ -3,10 +3,13 @@
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
+    fmt,
     fs::{self, OpenOptions},
     io::Write,
+    net::IpAddr,
     ops::Deref,
     path::{Path, PathBuf},
+    str::FromStr,
 };
 
 use rcgen::{
@@ -38,6 +41,151 @@ impl SaveOptions {
     pub fn force(mut self) -> Self {
         self.force = true;
         self
+    }
+}
+
+/// A DNS name for use in a [`SubjectAltName`].
+///
+/// [`DnsName::new`] applies a few sanity checks; [`DnsName::new_unchecked`]
+/// skips them.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DnsName(String);
+
+impl DnsName {
+    /// Creates a DNS name after basic sanity checks.
+    ///
+    /// The checks only catch common mistakes. They do not verify that the
+    /// name is well-formed (e.g. `host:4321` or `a..b` are accepted), and a
+    /// malformed name yields a SAN that never matches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CertGenError::InvalidSan`] if the name is empty, contains
+    /// whitespace or non-ASCII characters, or is an IP address (use
+    /// [`SubjectAltName::Ip`] for those; rustls will not match an IP against a
+    /// DNS SAN).
+    pub fn new(name: impl Into<String>) -> Result<Self, CertGenError> {
+        let name = name.into();
+        let reason = if name.is_empty() {
+            Some("DNS name is empty")
+        } else if !name.is_ascii() || name.chars().any(|c| c.is_ascii_whitespace()) {
+            Some("DNS name must be ASCII with no whitespace")
+        } else if name.parse::<IpAddr>().is_ok() {
+            Some("IP address given as DNS name; use an IP SAN")
+        } else {
+            None
+        };
+        match reason {
+            Some(reason) => Err(CertGenError::InvalidSan {
+                value: name,
+                reason,
+            }),
+            None => Ok(Self(name)),
+        }
+    }
+
+    /// Creates a DNS name without the checks in [`DnsName::new`].
+    ///
+    /// An escape hatch for names the checks wrongly reject. Certificate
+    /// generation still fails if the name is not ASCII.
+    pub fn new_unchecked(name: impl Into<String>) -> Self {
+        Self(name.into())
+    }
+
+    /// Returns the name as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for DnsName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A Subject Alternative Name (SAN) entry for a signed certificate.
+///
+/// SANs list the addresses a device is reachable at. rustls ignores the CN and
+/// only checks SANs, so peers must connect using one of these values.
+///
+/// [`FromStr`] auto-detects the type: input that parses as an IP address
+/// becomes [`SubjectAltName::Ip`], anything else [`SubjectAltName::Dns`].
+///
+/// # Example
+///
+/// ```
+/// use aranya_certgen::SubjectAltName;
+///
+/// let ip: SubjectAltName = "10.0.0.5".parse().unwrap();
+/// assert!(matches!(ip, SubjectAltName::Ip(_)));
+///
+/// let dns: SubjectAltName = "device1.example.com".parse().unwrap();
+/// assert!(matches!(dns, SubjectAltName::Dns(_)));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SubjectAltName {
+    /// A DNS name, e.g. `device1.example.com` or `*.example.com`.
+    Dns(DnsName),
+    /// An IPv4 or IPv6 address.
+    Ip(IpAddr),
+}
+
+impl SubjectAltName {
+    /// Creates a DNS SAN, checking the name with [`DnsName::new`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CertGenError::InvalidSan`] if [`DnsName::new`] rejects the
+    /// name.
+    pub fn dns(name: impl Into<String>) -> Result<Self, CertGenError> {
+        DnsName::new(name).map(Self::Dns)
+    }
+
+    /// Creates a DNS SAN without checking the name.
+    ///
+    /// See [`DnsName::new_unchecked`].
+    pub fn dns_unchecked(name: impl Into<String>) -> Self {
+        Self::Dns(DnsName::new_unchecked(name))
+    }
+
+    fn to_rcgen(&self) -> Result<SanType, CertGenError> {
+        Ok(match self {
+            Self::Dns(name) => SanType::DnsName(name.as_str().try_into()?),
+            Self::Ip(ip) => SanType::IpAddress(*ip),
+        })
+    }
+}
+
+impl From<DnsName> for SubjectAltName {
+    fn from(name: DnsName) -> Self {
+        Self::Dns(name)
+    }
+}
+
+impl From<IpAddr> for SubjectAltName {
+    fn from(ip: IpAddr) -> Self {
+        Self::Ip(ip)
+    }
+}
+
+impl FromStr for SubjectAltName {
+    type Err = CertGenError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.parse::<IpAddr>() {
+            Ok(ip) => Ok(Self::Ip(ip)),
+            Err(_) => Self::dns(s),
+        }
+    }
+}
+
+impl fmt::Display for SubjectAltName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Dns(name) => write!(f, "DNS:{name}"),
+            Self::Ip(ip) => write!(f, "IP:{ip}"),
+        }
     }
 }
 
@@ -160,6 +308,10 @@ impl CaCert {
     /// Creates a new P-256 ECDSA key pair and generates a certificate signed by
     /// this CA. The resulting certificate cannot sign other certificates.
     ///
+    /// The CN is also used as the certificate's only SAN (an IP SAN if it
+    /// parses as an IP address, otherwise a DNS SAN). Use
+    /// [`CaCert::generate_with_sans`] to list multiple addresses.
+    ///
     /// # Arguments
     ///
     /// * `cn` - The Common Name (CN) for the certificate.
@@ -171,17 +323,78 @@ impl CaCert {
     /// - `days` is 0 ([`CertGenError::InvalidDays`])
     /// - Key generation or certificate signing fails ([`CertGenError::Generate`])
     pub fn generate(&self, cn: &str, days: u32) -> Result<SignedCert, CertGenError> {
+        self.generate_with_sans(cn, &[], days)
+    }
+
+    /// Generates a leaf certificate signed by this CA with explicit SANs.
+    ///
+    /// Use this when a device is reachable at more than one address (e.g.
+    /// several IPs and/or DNS names). Peers may connect using any of them.
+    ///
+    /// If `sans` is empty, the CN is used as the only SAN, as in
+    /// [`CaCert::generate`]. Otherwise exactly the given SANs are used (the CN
+    /// is not added) and duplicates are removed.
+    ///
+    /// # Arguments
+    ///
+    /// * `cn` - The Common Name (CN) for the certificate.
+    /// * `sans` - The Subject Alternative Names for the certificate.
+    /// * `days` - The validity period in days from now. Must be greater than 0.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - `days` is 0 ([`CertGenError::InvalidDays`])
+    /// - A DNS SAN (or the CN, when it is used as the SAN) is not ASCII
+    ///   ([`CertGenError::Generate`])
+    /// - Key generation or certificate signing fails ([`CertGenError::Generate`])
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use aranya_certgen::{CaCert, SubjectAltName};
+    ///
+    /// let ca = CaCert::new("My CA", 365).unwrap();
+    /// let sans = [
+    ///     "10.0.0.5".parse::<SubjectAltName>().unwrap(),
+    ///     "192.168.1.5".parse().unwrap(),
+    ///     SubjectAltName::dns("device1.example.com").unwrap(),
+    /// ];
+    /// let signed = ca.generate_with_sans("device1", &sans, 365).unwrap();
+    /// ```
+    pub fn generate_with_sans(
+        &self,
+        cn: &str,
+        sans: &[SubjectAltName],
+        days: u32,
+    ) -> Result<SignedCert, CertGenError> {
         if days == 0 {
             return Err(CertGenError::InvalidDays);
         }
+        let sans = if sans.is_empty() {
+            // Unchecked to preserve prior behavior for any CN.
+            vec![match cn.parse::<IpAddr>() {
+                Ok(ip) => SubjectAltName::Ip(ip),
+                Err(_) => SubjectAltName::dns_unchecked(cn),
+            }]
+        } else {
+            let mut out: Vec<SubjectAltName> = Vec::with_capacity(sans.len());
+            for san in sans {
+                if !out.contains(san) {
+                    out.push(san.clone());
+                }
+            }
+            out
+        };
         // Create issuer on-demand using a reference to our key.
         let issuer = Issuer::from_ca_cert_pem(&self.cert_pem, self.key.deref())?;
-        let (cert, key) = generate_signed_cert(cn, &issuer, days)?;
+        let (cert, key) = generate_signed_cert(cn, &sans, &issuer, days)?;
         let cert_pem = cert.pem();
 
         Ok(SignedCert {
             cert_pem,
             key: Zeroizing::new(key),
+            sans,
         })
     }
 
@@ -266,6 +479,7 @@ impl CaCert {
 pub struct SignedCert {
     cert_pem: String,
     key: Zeroizing<KeyPair>,
+    sans: Vec<SubjectAltName>,
 }
 
 impl SignedCert {
@@ -289,6 +503,11 @@ impl SignedCert {
     /// Returns the certificate as a PEM-encoded string.
     pub fn cert_pem(&self) -> &str {
         &self.cert_pem
+    }
+
+    /// Returns the Subject Alternative Names in the certificate.
+    pub fn subject_alt_names(&self) -> &[SubjectAltName] {
+        &self.sans
     }
 }
 
@@ -388,6 +607,7 @@ fn generate_root_ca(cn: &str, days: u32) -> Result<(Certificate, KeyPair), CertG
 /// Generates a certificate signed by a CA with a P-256 ECDSA private key.
 fn generate_signed_cert(
     cn: &str,
+    sans: &[SubjectAltName],
     issuer: &Issuer<'_, impl SigningKey>,
     days: u32,
 ) -> Result<(Certificate, KeyPair), CertGenError> {
@@ -407,13 +627,11 @@ fn generate_signed_cert(
         ExtendedKeyUsagePurpose::ClientAuth,
     ];
 
-    // Add CN as SAN for rustls compatibility (rustls ignores CN, only checks SAN).
-    // Auto-detect whether CN is an IP address or hostname and use the appropriate SAN type.
-    params.subject_alt_names = if let Ok(ip) = cn.parse::<std::net::IpAddr>() {
-        vec![SanType::IpAddress(ip)]
-    } else {
-        vec![SanType::DnsName(cn.to_string().try_into()?)]
-    };
+    // rustls ignores CN and only checks SANs.
+    params.subject_alt_names = sans
+        .iter()
+        .map(SubjectAltName::to_rcgen)
+        .collect::<Result<_, _>>()?;
 
     let now = OffsetDateTime::now_utc();
     params.not_before = now;
