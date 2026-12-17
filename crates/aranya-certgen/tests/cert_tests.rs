@@ -346,6 +346,24 @@ fn test_empty_sans_falls_back_to_cn() {
 }
 
 #[test]
+fn test_invalid_cn_fallback_rejected() {
+    let ca = CaCert::new("Test CA", 365).expect("should create CA");
+
+    // With no SANs the CN becomes the SAN, so it must pass `DnsName::new`.
+    for cn in ["My Device", "host:4321"] {
+        assert!(
+            matches!(ca.generate(cn, 365), Err(CertGenError::InvalidSan { .. })),
+            "expected InvalidSan for CN {cn:?}"
+        );
+    }
+
+    // Any CN is fine when SANs are given explicitly.
+    let sans = [SubjectAltName::Ip("10.0.0.5".parse().unwrap())];
+    ca.generate_with_sans("My Device", &sans, 365)
+        .expect("should generate cert");
+}
+
+#[test]
 fn test_wildcard_dns_san() {
     let ca = CaCert::new("Test CA", 365).expect("should create CA");
 
@@ -375,7 +393,15 @@ fn test_san_parse_auto_detects() {
 
 #[test]
 fn test_invalid_dns_sans_rejected() {
-    for bad in ["", "has space", "10.0.0.5", "::1", "caf\u{e9}.example"] {
+    for bad in [
+        "",
+        "has space",
+        "10.0.0.5",
+        "::1",
+        "caf\u{e9}.example",
+        "host:4321",
+        "host/path",
+    ] {
         assert!(
             matches!(
                 SubjectAltName::dns(bad),

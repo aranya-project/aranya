@@ -3,6 +3,7 @@
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
+    collections::HashSet,
     fmt,
     fs::{self, OpenOptions},
     io::Write,
@@ -54,22 +55,22 @@ pub struct DnsName(String);
 impl DnsName {
     /// Creates a DNS name after basic sanity checks.
     ///
-    /// The checks only catch common mistakes. They do not verify that the
-    /// name is well-formed (e.g. `host:4321` or `a..b` are accepted), and a
+    /// The name may only contain ASCII letters, digits, `.`, `-`, `_` and `*`
+    /// (for wildcards). The checks only catch common mistakes. They do not
+    /// verify that the name is well-formed (e.g. `a..b` is accepted), and a
     /// malformed name yields a SAN that never matches.
     ///
     /// # Errors
     ///
-    /// Returns [`CertGenError::InvalidSan`] if the name is empty, contains
-    /// whitespace or non-ASCII characters, or is an IP address (use
-    /// [`SubjectAltName::Ip`] for those; rustls will not match an IP against a
-    /// DNS SAN).
+    /// Returns [`CertGenError::InvalidSan`] if the name is empty, contains any
+    /// other character, or is an IP address (use [`SubjectAltName::Ip`] for
+    /// those; rustls will not match an IP against a DNS SAN).
     pub fn new(name: impl Into<String>) -> Result<Self, CertGenError> {
         let name = name.into();
         let reason = if name.is_empty() {
             Some("DNS name is empty")
-        } else if !name.is_ascii() || name.chars().any(|c| c.is_ascii_whitespace()) {
-            Some("DNS name must be ASCII with no whitespace")
+        } else if !name.chars().all(is_dns_char) {
+            Some("DNS name may only contain ASCII letters, digits, '.', '-', '_' and '*'")
         } else if name.parse::<IpAddr>().is_ok() {
             Some("IP address given as DNS name; use an IP SAN")
         } else {
@@ -96,6 +97,14 @@ impl DnsName {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// Returns whether `c` may appear in a [`DnsName`].
+///
+/// `_` is not valid in hostnames but is common in practice and accepted by
+/// rustls. `*` is for wildcard labels.
+fn is_dns_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '*')
 }
 
 impl fmt::Display for DnsName {
@@ -309,8 +318,9 @@ impl CaCert {
     /// this CA. The resulting certificate cannot sign other certificates.
     ///
     /// The CN is also used as the certificate's only SAN (an IP SAN if it
-    /// parses as an IP address, otherwise a DNS SAN). Use
-    /// [`CaCert::generate_with_sans`] to list multiple addresses.
+    /// parses as an IP address, otherwise a DNS SAN checked with
+    /// [`DnsName::new`]). Use [`CaCert::generate_with_sans`] to list multiple
+    /// addresses, or to use a CN that is not a valid address.
     ///
     /// # Arguments
     ///
@@ -321,6 +331,8 @@ impl CaCert {
     ///
     /// Returns an error if:
     /// - `days` is 0 ([`CertGenError::InvalidDays`])
+    /// - The CN is neither an IP address nor a valid DNS name
+    ///   ([`CertGenError::InvalidSan`])
     /// - Key generation or certificate signing fails ([`CertGenError::Generate`])
     pub fn generate(&self, cn: &str, days: u32) -> Result<SignedCert, CertGenError> {
         self.generate_with_sans(cn, &[], days)
@@ -332,7 +344,7 @@ impl CaCert {
     /// several IPs and/or DNS names). Peers may connect using any of them.
     ///
     /// If `sans` is empty, the CN is used as the only SAN, as in
-    /// [`CaCert::generate`]. Otherwise exactly the given SANs are used (the CN
+    /// [`CaCert::generate`], and must be an IP address or a valid DNS name. Otherwise exactly the given SANs are used (the CN
     /// is not added) and duplicates are removed.
     ///
     /// # Arguments
@@ -345,8 +357,9 @@ impl CaCert {
     ///
     /// Returns an error if:
     /// - `days` is 0 ([`CertGenError::InvalidDays`])
-    /// - A DNS SAN (or the CN, when it is used as the SAN) is not ASCII
-    ///   ([`CertGenError::Generate`])
+    /// - `sans` is empty and the CN is neither an IP address nor a valid DNS
+    ///   name ([`CertGenError::InvalidSan`])
+    /// - A DNS SAN is not ASCII ([`CertGenError::Generate`])
     /// - Key generation or certificate signing fails ([`CertGenError::Generate`])
     ///
     /// # Example
@@ -372,19 +385,14 @@ impl CaCert {
             return Err(CertGenError::InvalidDays);
         }
         let sans = if sans.is_empty() {
-            // Unchecked to preserve prior behavior for any CN.
-            vec![match cn.parse::<IpAddr>() {
-                Ok(ip) => SubjectAltName::Ip(ip),
-                Err(_) => SubjectAltName::dns_unchecked(cn),
-            }]
+            vec![cn.parse::<SubjectAltName>()?]
         } else {
-            let mut out: Vec<SubjectAltName> = Vec::with_capacity(sans.len());
-            for san in sans {
-                if !out.contains(san) {
-                    out.push(san.clone());
-                }
-            }
-            out
+            // Drop duplicates, keeping the caller's order.
+            let mut seen = HashSet::with_capacity(sans.len());
+            sans.iter()
+                .filter(|san| seen.insert(*san))
+                .cloned()
+                .collect()
         };
         // Create issuer on-demand using a reference to our key.
         let issuer = Issuer::from_ca_cert_pem(&self.cert_pem, self.key.deref())?;
