@@ -42,6 +42,15 @@ pub enum CertGenError {
     #[error("Invalid validity period: days must be greater than 0")]
     InvalidDays,
 
+    /// Invalid Subject Alternative Name.
+    #[error("Invalid subject alternative name '{value}': {reason}")]
+    InvalidSan {
+        /// The rejected value.
+        value: String,
+        /// Why it was rejected.
+        reason: &'static str,
+    },
+
     /// Directory does not exist.
     #[error("Directory does not exist: {0}")]
     DirNotFound(String),

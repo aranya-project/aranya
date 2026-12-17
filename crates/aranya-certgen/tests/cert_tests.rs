@@ -4,7 +4,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use aranya_certgen::{CaCert, CertGenError, CertPaths, SaveOptions};
+use aranya_certgen::{CaCert, CertGenError, CertPaths, SaveOptions, SubjectAltName};
 use x509_parser::prelude::*;
 
 #[test]
@@ -255,4 +255,170 @@ fn test_ipv6_cn_creates_ip_san() {
         }
         other => panic!("expected IPAddress, got {:?}", other),
     }
+}
+
+/// Returns the SANs of a PEM certificate as `SubjectAltName`s.
+fn parse_sans(cert_pem: &str) -> Vec<SubjectAltName> {
+    let (_, pem) = parse_x509_pem(cert_pem.as_bytes()).expect("should parse PEM");
+    let x509_cert = pem.parse_x509().expect("should parse cert");
+    let san_ext = x509_cert
+        .get_extension_unique(&oid_registry::OID_X509_EXT_SUBJECT_ALT_NAME)
+        .expect("should have SAN extension")
+        .expect("SAN extension should exist");
+    let san = match san_ext.parsed_extension() {
+        ParsedExtension::SubjectAlternativeName(san) => san,
+        _ => panic!("expected SubjectAlternativeName"),
+    };
+    san.general_names
+        .iter()
+        .map(|gn| match gn {
+            GeneralName::DNSName(name) => SubjectAltName::dns_unchecked(*name),
+            GeneralName::IPAddress(bytes) => match bytes.len() {
+                4 => {
+                    let arr: [u8; 4] = (*bytes).try_into().expect("4 bytes");
+                    SubjectAltName::Ip(IpAddr::V4(Ipv4Addr::from(arr)))
+                }
+                16 => {
+                    let arr: [u8; 16] = (*bytes).try_into().expect("16 bytes");
+                    SubjectAltName::Ip(IpAddr::V6(Ipv6Addr::from(arr)))
+                }
+                n => panic!("unexpected IP length {n}"),
+            },
+            other => panic!("unexpected SAN {:?}", other),
+        })
+        .collect()
+}
+
+#[test]
+fn test_multiple_sans() {
+    let ca = CaCert::new("Test CA", 365).expect("should create CA");
+
+    let sans = vec![
+        SubjectAltName::Ip("10.0.0.5".parse().unwrap()),
+        SubjectAltName::Ip("192.168.1.5".parse().unwrap()),
+        SubjectAltName::Ip("fd00::5".parse().unwrap()),
+        SubjectAltName::dns("device1.example.com").unwrap(),
+        SubjectAltName::dns("device1.local").unwrap(),
+    ];
+    let cert = ca
+        .generate_with_sans("device1", &sans, 365)
+        .expect("should generate cert");
+
+    // Exactly the given SANs; the CN is not added.
+    assert_eq!(parse_sans(cert.cert_pem()), sans);
+    assert_eq!(cert.subject_alt_names(), sans.as_slice());
+
+    // Still signed by the CA.
+    let (_, ca_pem) = parse_x509_pem(ca.cert_pem().as_bytes()).unwrap();
+    let ca_cert = ca_pem.parse_x509().unwrap();
+    let (_, pem) = parse_x509_pem(cert.cert_pem().as_bytes()).unwrap();
+    pem.parse_x509()
+        .unwrap()
+        .verify_signature(Some(ca_cert.public_key()))
+        .expect("certificate should be signed by CA");
+}
+
+#[test]
+fn test_duplicate_sans_removed() {
+    let ca = CaCert::new("Test CA", 365).expect("should create CA");
+
+    let ip = SubjectAltName::Ip("10.0.0.5".parse().unwrap());
+    let dns = SubjectAltName::dns("device1.example.com").unwrap();
+    let cert = ca
+        .generate_with_sans("device1", &[ip.clone(), dns.clone(), ip.clone()], 365)
+        .expect("should generate cert");
+
+    assert_eq!(parse_sans(cert.cert_pem()), vec![ip, dns]);
+}
+
+#[test]
+fn test_empty_sans_falls_back_to_cn() {
+    let ca = CaCert::new("Test CA", 365).expect("should create CA");
+
+    let cert = ca
+        .generate_with_sans("10.0.0.5", &[], 365)
+        .expect("should generate cert");
+
+    assert_eq!(
+        parse_sans(cert.cert_pem()),
+        vec![SubjectAltName::Ip("10.0.0.5".parse().unwrap())]
+    );
+}
+
+#[test]
+fn test_invalid_cn_fallback_rejected() {
+    let ca = CaCert::new("Test CA", 365).expect("should create CA");
+
+    // With no SANs the CN becomes the SAN, so it must pass `DnsName::new`.
+    for cn in ["My Device", "host:4321"] {
+        assert!(
+            matches!(ca.generate(cn, 365), Err(CertGenError::InvalidSan { .. })),
+            "expected InvalidSan for CN {cn:?}"
+        );
+    }
+
+    // Any CN is fine when SANs are given explicitly.
+    let sans = [SubjectAltName::Ip("10.0.0.5".parse().unwrap())];
+    ca.generate_with_sans("My Device", &sans, 365)
+        .expect("should generate cert");
+}
+
+#[test]
+fn test_wildcard_dns_san() {
+    let ca = CaCert::new("Test CA", 365).expect("should create CA");
+
+    let sans = vec![SubjectAltName::dns("*.example.com").unwrap()];
+    let cert = ca
+        .generate_with_sans("wildcard", &sans, 365)
+        .expect("should generate cert");
+
+    assert_eq!(parse_sans(cert.cert_pem()), sans);
+}
+
+#[test]
+fn test_san_parse_auto_detects() {
+    assert_eq!(
+        "10.0.0.5".parse::<SubjectAltName>().unwrap(),
+        SubjectAltName::Ip("10.0.0.5".parse().unwrap())
+    );
+    assert_eq!(
+        "::1".parse::<SubjectAltName>().unwrap(),
+        SubjectAltName::Ip("::1".parse().unwrap())
+    );
+    assert_eq!(
+        "host.example.com".parse::<SubjectAltName>().unwrap(),
+        SubjectAltName::dns("host.example.com").unwrap()
+    );
+}
+
+#[test]
+fn test_invalid_dns_sans_rejected() {
+    for bad in [
+        "",
+        "has space",
+        "10.0.0.5",
+        "::1",
+        "caf\u{e9}.example",
+        "host:4321",
+        "host/path",
+    ] {
+        assert!(
+            matches!(
+                SubjectAltName::dns(bad),
+                Err(CertGenError::InvalidSan { .. })
+            ),
+            "expected InvalidSan for {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn test_dns_unchecked_skips_validation() {
+    // `dns` rejects an IP literal; `dns_unchecked` is the escape hatch.
+    let san = SubjectAltName::dns_unchecked("10.0.0.5");
+    let ca = CaCert::new("Test CA", 365).expect("should create CA");
+    let cert = ca
+        .generate_with_sans("device1", std::slice::from_ref(&san), 365)
+        .expect("should generate cert");
+    assert_eq!(parse_sans(cert.cert_pem()), vec![san]);
 }

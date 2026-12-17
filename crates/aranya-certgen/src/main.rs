@@ -10,11 +10,14 @@
 //!
 //! # Create a signed certificate with P-256 ECDSA key (creates ./cert.crt.pem and ./cert.key.pem)
 //! aranya-certgen signed ca --cn server
+//!
+//! # Signed certificate valid for several addresses
+//! aranya-certgen signed ca --cn device1 --ip 10.0.0.5 --ip fd00::5 --dns device1.example.com
 //! ```
 
-use std::path::PathBuf;
+use std::{net::IpAddr, path::PathBuf};
 
-use aranya_certgen::{CaCert, CertGenError, CertPaths, SaveOptions};
+use aranya_certgen::{CaCert, CertGenError, CertPaths, SaveOptions, SubjectAltName};
 use clap::{Args, Parser, Subcommand};
 
 /// Command-line arguments for the certgen tool.
@@ -92,10 +95,42 @@ enum Commands {
         #[command(flatten)]
         args: OutputArgs,
 
+        /// DNS name SAN. Repeat for multiple names.
+        ///
+        /// If no --dns or --ip is given, the CN is used as the only SAN.
+        #[arg(long = "dns", value_name = "NAME", value_parser = parse_dns)]
+        dns: Vec<SubjectAltName>,
+
+        /// IP address SAN (IPv4 or IPv6). Repeat for multiple addresses.
+        ///
+        /// If no --dns or --ip is given, the CN is used as the only SAN.
+        #[arg(long = "ip", value_name = "ADDR")]
+        ip: Vec<IpAddr>,
+
         /// Output path prefix (creates {output}.crt.pem and {output}.key.pem).
         #[arg(long, short, default_value = "cert")]
         output: PathBuf,
     },
+}
+
+/// Parses a `--dns` value.
+///
+/// Returns only the reason on failure; clap already prints the value.
+fn parse_dns(s: &str) -> Result<SubjectAltName, String> {
+    SubjectAltName::dns(s).map_err(|err| match err {
+        CertGenError::InvalidSan { reason, .. } => reason.to_string(),
+        err => err.to_string(),
+    })
+}
+
+/// Returns whether peers can reach the device using the CN, i.e. whether one
+/// of `sans` matches it.
+fn cn_in_sans(cn: &str, sans: &[SubjectAltName]) -> bool {
+    let cn_ip = cn.parse::<IpAddr>().ok();
+    sans.iter().any(|san| match san {
+        SubjectAltName::Ip(ip) => cn_ip == Some(*ip),
+        SubjectAltName::Dns(name) => name.as_str().eq_ignore_ascii_case(cn),
+    })
 }
 
 fn main() -> Result<(), CertGenError> {
@@ -111,17 +146,39 @@ fn main() -> Result<(), CertGenError> {
 
             println!("  Certificate: {}", paths.cert().display());
         }
-        Commands::Signed { args, output, ca } => {
+        Commands::Signed {
+            args,
+            output,
+            ca,
+            dns,
+            ip,
+        } => {
             let ca_paths = CertPaths::new(&ca);
             let paths = CertPaths::new(&output);
 
             let ca = CaCert::load(&ca_paths)?;
 
+            let sans: Vec<SubjectAltName> =
+                ip.into_iter().map(SubjectAltName::Ip).chain(dns).collect();
+
             println!("Generating certificate '{}'...", args.cn);
-            let signed = ca.generate(&args.cn, args.days)?;
+            let signed = ca.generate_with_sans(&args.cn, &sans, args.days)?;
             signed.save(&paths, args.get_save_options())?;
 
             println!("  Certificate: {}", paths.cert().display());
+            let cert_sans = signed.subject_alt_names();
+            let sans = cert_sans
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!("  SANs: {sans}");
+            if !cn_in_sans(&args.cn, cert_sans) {
+                println!(
+                    "  Warning: CN '{}' is not a SAN; peers cannot connect using it",
+                    args.cn
+                );
+            }
         }
     }
 
